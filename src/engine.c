@@ -45,6 +45,30 @@ static int host_is_little_endian(void) {
     return *(uint8_t*)&x == 1;
 }
 
+/* ===== overflow-checked arithmetic helpers ============================ */
+
+static int safe_add_size(size_t a, size_t b, size_t* out) {
+    if (a > SIZE_MAX - b) return 0;
+    *out = a + b;
+    return 1;
+}
+
+static int safe_mul_size(size_t a, size_t b, size_t* out) {
+    if (b != 0 && a > SIZE_MAX / b) return 0;
+    *out = a * b;
+    return 1;
+}
+
+static int safe_align16(size_t a, size_t* out) {
+    if (a > SIZE_MAX - 15u) return 0;
+    *out = (a + 15u) & ~(size_t)15u;
+    return 1;
+}
+
+static int valid_rank(uint32_t r) {
+    return r == 1 || r == 2 || r == 4;
+}
+
 /* ===== parameter-size computation per op ============================== */
 
 static cinf_status_t params_size(cinf_op_kind_t k,
@@ -53,16 +77,28 @@ static cinf_status_t params_size(cinf_op_kind_t k,
                                  uint32_t* out_params_count) {
     switch (k) {
         case CINF_OP_LINEAR: {
-            uint32_t in_f  = in->c;
-            uint32_t out_f = out->c;
-            *out_params_count = in_f * out_f + out_f;
+            size_t prod = 0, total = 0;
+            if (!safe_mul_size((size_t)in->c, (size_t)out->c, &prod) ||
+                !safe_add_size(prod, (size_t)out->c, &total) ||
+                total > UINT32_MAX) {
+                return CINF_ERR_SHAPE;
+            }
+            *out_params_count = (uint32_t)total;
             return CINF_OK;
         }
         case CINF_OP_CONV2D: {
             if (in->h < out->h || in->w < out->w) return CINF_ERR_SHAPE;
             uint32_t K = in->h - out->h + 1;
             if (in->w - out->w + 1 != K) return CINF_ERR_SHAPE;
-            *out_params_count = out->c * in->c * K * K + out->c;
+            size_t prod = 0, total = 0;
+            if (!safe_mul_size((size_t)out->c, (size_t)in->c, &prod) ||
+                !safe_mul_size(prod, (size_t)K, &prod) ||
+                !safe_mul_size(prod, (size_t)K, &prod) ||
+                !safe_add_size(prod, (size_t)out->c, &total) ||
+                total > UINT32_MAX) {
+                return CINF_ERR_SHAPE;
+            }
+            *out_params_count = (uint32_t)total;
             return CINF_OK;
         }
         case CINF_OP_MAXPOOL2D:
@@ -137,6 +173,7 @@ cinf_status_t cinf_load_model(const void* buffer, size_t size, cinf_model_t* m) 
     uint32_t version = rd_u32(p + 4);
     if (version != CINF_VERSION) return CINF_ERR_UNSUPPORTED_VERSION;
     uint32_t n_layers = rd_u32(p + 8);
+    if (n_layers == 0) return CINF_ERR_SHAPE;
     /* uint32_t weight_bytes = rd_u32(p + 12); -- advisory, re-derived */
     p += 16;
 
@@ -200,6 +237,56 @@ cinf_status_t cinf_load_model(const void* buffer, size_t size, cinf_model_t* m) 
             r->param_ptr  = p - pb;
             r->param_count = pb / 4;
 
+            /* Validate ranks, non-zero non-overflowing numel, and per-op invariants. */
+            if (!valid_rank(r->in_view.rank) || !valid_rank(r->out_view.rank)) {
+                free(parsed); return CINF_ERR_SHAPE;
+            }
+            uint32_t in_numel  = cinf_numel(&r->in_view);
+            uint32_t out_numel = cinf_numel(&r->out_view);
+            if (in_numel == 0 || out_numel == 0) {
+                free(parsed); return CINF_ERR_SHAPE;
+            }
+            switch (r->kind) {
+                case CINF_OP_LINEAR:
+                    if (r->in_view.rank < 2 || r->out_view.rank < 2 ||
+                        r->in_view.n != 1 || r->in_view.h != 1 || r->in_view.w != 1 ||
+                        r->out_view.n != 1 || r->out_view.h != 1 || r->out_view.w != 1) {
+                        free(parsed); return CINF_ERR_SHAPE;
+                    }
+                    break;
+                case CINF_OP_CONV2D:
+                    if (r->in_view.rank != 4 || r->out_view.rank != 4 ||
+                        r->in_view.n != 1 || r->out_view.n != 1 ||
+                        r->out_view.h == 0 || r->out_view.w == 0) {
+                        free(parsed); return CINF_ERR_SHAPE;
+                    }
+                    break;
+                case CINF_OP_MAXPOOL2D:
+                    if (r->in_view.rank != 4 || r->out_view.rank != 4 ||
+                        r->in_view.n != 1 || r->out_view.n != 1 ||
+                        r->in_view.c != r->out_view.c ||
+                        r->out_view.h == 0 || r->out_view.w == 0 ||
+                        r->in_view.h < r->out_view.h || r->in_view.w < r->out_view.w ||
+                        r->in_view.h % r->out_view.h != 0 || r->in_view.w % r->out_view.w != 0) {
+                        free(parsed); return CINF_ERR_SHAPE;
+                    }
+                    break;
+                case CINF_OP_FLATTEN:
+                    if (in_numel != out_numel) {
+                        free(parsed); return CINF_ERR_SHAPE;
+                    }
+                    break;
+                case CINF_OP_RELU:
+                case CINF_OP_SIGMOID:
+                case CINF_OP_SOFTMAX:
+                    if (!cinf_shape_eq(&r->in_view, &r->out_view)) {
+                        free(parsed); return CINF_ERR_SHAPE;
+                    }
+                    break;
+                default:
+                    free(parsed); return CINF_ERR_UNSUPPORTED_OP;
+            }
+
             /* Validate: output of layer i-1 must match input of layer i. */
             if (i == 0) {
                 prev_out = r->in_view;
@@ -229,27 +316,39 @@ cinf_status_t cinf_load_model(const void* buffer, size_t size, cinf_model_t* m) 
      * `in` and write `out` even if the in-place aliasing would corrupt
      * the result (e.g. Linear in_f > out_f). */
 
-    uint32_t total_params = 0;
-    uint32_t total_act     = 0;
+    size_t total_params = 0;
+    size_t total_act    = 0;
     for (uint32_t i = 0; i < n_layers; ++i) {
-        uint32_t n = cinf_numel(&parsed[i].out_view);
-        total_params += parsed[i].param_count;
-        total_act    += n;
+        size_t n = (size_t)cinf_numel(&parsed[i].out_view);
+        if (!safe_add_size(total_params, (size_t)parsed[i].param_count, &total_params) ||
+            !safe_add_size(total_act, n, &total_act)) {
+            free(parsed); cinf_free_model(m); return CINF_ERR_OOM;
+        }
     }
     uint32_t input_numel = cinf_numel(&parsed[0].in_view);
-    total_act += input_numel;
+    if (!safe_add_size(total_act, (size_t)input_numel, &total_act)) {
+        free(parsed); cinf_free_model(m); return CINF_ERR_OOM;
+    }
 
-    size_t nodes_bytes   = (size_t)n_layers * sizeof(cinf_op_node_t);
-    size_t tensors_bytes = (size_t)(n_layers + 1) * sizeof(cinf_tensor_t);
-    size_t params_bytes  = (size_t)total_params * sizeof(float);
-    size_t act_bytes     = (size_t)total_act * sizeof(float);
+    size_t n_tensors = 0;
+    size_t nodes_bytes = 0, tensors_bytes = 0, params_bytes = 0, act_bytes = 0;
+    if (!safe_add_size((size_t)n_layers, 1u, &n_tensors) ||
+        !safe_mul_size((size_t)n_layers, sizeof(cinf_op_node_t), &nodes_bytes) ||
+        !safe_mul_size(n_tensors, sizeof(cinf_tensor_t), &tensors_bytes) ||
+        !safe_mul_size(total_params, sizeof(float), &params_bytes) ||
+        !safe_mul_size(total_act, sizeof(float), &act_bytes)) {
+        free(parsed); cinf_free_model(m); return CINF_ERR_OOM;
+    }
 
     /* align each segment to 16 bytes for safety */
     size_t off = 0;
-    off = (off + 15) & ~(size_t)15;  size_t off_nodes   = off; off += nodes_bytes;
-    off = (off + 15) & ~(size_t)15;  size_t off_tensors = off; off += tensors_bytes;
-    off = (off + 15) & ~(size_t)15;  size_t off_params  = off; off += params_bytes;
-    off = (off + 15) & ~(size_t)15;  size_t off_act     = off; off += act_bytes;
+    size_t off_nodes = 0, off_tensors = 0, off_params = 0, off_act = 0;
+    if (!safe_align16(off, &off_nodes)   || !safe_add_size(off_nodes, nodes_bytes, &off) ||
+        !safe_align16(off, &off_tensors) || !safe_add_size(off_tensors, tensors_bytes, &off) ||
+        !safe_align16(off, &off_params)  || !safe_add_size(off_params, params_bytes, &off) ||
+        !safe_align16(off, &off_act)     || !safe_add_size(off_act, act_bytes, &off)) {
+        free(parsed); cinf_free_model(m); return CINF_ERR_OOM;
+    }
 
     m->arena.capacity = off;
     m->arena.base = (uint8_t*)malloc(m->arena.capacity);

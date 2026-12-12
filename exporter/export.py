@@ -23,7 +23,6 @@ The exporter walks the model in declaration order and emits a single
 from __future__ import annotations
 import io
 import struct
-from typing import Iterable
 import numpy as np
 import torch
 import torch.nn as nn
@@ -68,16 +67,8 @@ def _build_record(
     return buf.getvalue()
 
 
-def _shape_of(t: torch.Tensor) -> tuple:
-    if t.dim() == 1:
-        return (t.shape[0], 1, 1, 1)
-    if t.dim() == 2:
-        return (t.shape[0], t.shape[1], 1, 1)
-    if t.dim() == 4:
-        return tuple(t.shape)
-    raise UnsupportedLayerError(
-        f"rank {t.dim()} tensors not supported (only 1, 2, 4)"
-    )
+def _pair(v: int | tuple[int, int]) -> tuple[int, int]:
+    return (v, v) if isinstance(v, int) else (v[0], v[1])
 
 
 def _as_input_shape(t: torch.Tensor) -> tuple:
@@ -85,8 +76,16 @@ def _as_input_shape(t: torch.Tensor) -> tuple:
     if t.dim() == 1:
         return (1, t.shape[0], 1, 1)
     if t.dim() == 2:
+        if t.shape[0] != 1:
+            raise UnsupportedLayerError(
+                f"only batch size 1 is supported (got batch={t.shape[0]})"
+            )
         return (1, t.shape[1], 1, 1)
     if t.dim() == 4:
+        if t.shape[0] != 1:
+            raise UnsupportedLayerError(
+                f"only batch size 1 is supported (got batch={t.shape[0]})"
+            )
         return tuple(t.shape)
     raise UnsupportedLayerError(f"rank {t.dim()} not supported")
 
@@ -98,11 +97,9 @@ def _emit(model: nn.Module, sample: torch.Tensor) -> bytes:
         x = sample
         records: list[bytes] = []
         cur = x
-        prev_out_shape: tuple | None = None
 
         for module in model.modules():
-            if module is model:
-                # Skip the root (we handle its children below).
+            if len(list(module.children())) > 0:
                 continue
             in_shape = _as_input_shape(cur)
             if isinstance(module, SUPPORTED_LINEAR):
@@ -120,6 +117,17 @@ def _emit(model: nn.Module, sample: torch.Tensor) -> bytes:
                 records.append(_build_record(1, in_shape, out_shape, payload))
                 cur = y
             elif isinstance(module, SUPPORTED_CONV):
+                if (
+                    module.stride != (1, 1)
+                    or module.padding != (0, 0)
+                    or module.dilation != (1, 1)
+                    or module.groups != 1
+                    or module.kernel_size[0] != module.kernel_size[1]
+                ):
+                    raise UnsupportedLayerError(
+                        "Conv2d only supports stride=(1,1), padding=(0,0), "
+                        "dilation=(1,1), groups=1, and square kernels"
+                    )
                 # Conv2d weight: (out_c, in_c, k, k)
                 W = module.weight.detach().cpu().contiguous().numpy()
                 b = (
@@ -133,6 +141,15 @@ def _emit(model: nn.Module, sample: torch.Tensor) -> bytes:
                 records.append(_build_record(2, in_shape, out_shape, payload))
                 cur = y
             elif isinstance(module, SUPPORTED_POOL):
+                k = _pair(module.kernel_size)
+                s = _pair(module.stride)
+                p = _pair(module.padding)
+                d = _pair(module.dilation)
+                if s != k or p != (0, 0) or d != (1, 1) or module.ceil_mode:
+                    raise UnsupportedLayerError(
+                        "MaxPool2d only supports stride==kernel_size, padding=0, "
+                        "dilation=1, and ceil_mode=False"
+                    )
                 y = module(cur)
                 out_shape = _as_input_shape(y)
                 records.append(_build_record(3, in_shape, out_shape, b""))
@@ -153,11 +170,16 @@ def _emit(model: nn.Module, sample: torch.Tensor) -> bytes:
                 records.append(_build_record(6, in_shape, out_shape, b""))
                 cur = y
             elif isinstance(module, SUPPORTED_SOFTMAX):
-                # We expect Softmax(dim=...) matching the engine's row.
-                if module.dim is None or module.dim < 0:
-                    # The C engine normalizes the entire tensor when rank != 4
-                    # or along the last dim for rank 4. Match nn.Softmax(dim=-1).
-                    pass
+                dim = module.dim
+                if dim is None:
+                    raise UnsupportedLayerError(
+                        "Softmax requires an explicit dim on the last axis"
+                    )
+                norm_dim = dim if dim >= 0 else cur.dim() + dim
+                if norm_dim != cur.dim() - 1:
+                    raise UnsupportedLayerError(
+                        f"Softmax only supports the last dimension (got dim={dim} for rank-{cur.dim()} tensor)"
+                    )
                 y = module(cur)
                 out_shape = _as_input_shape(y)
                 records.append(_build_record(7, in_shape, out_shape, b""))
@@ -168,25 +190,24 @@ def _emit(model: nn.Module, sample: torch.Tensor) -> bytes:
                 )
 
         # Header
-        weight_bytes = sum(len(r) - 28 for r in records)  # payload-only
-        # Each record has a 28-byte fixed prefix (op_kind + rank + 4 shape +
-        # rank + 4 shape + param_bytes = 4*7 = 28).
+        weight_bytes = sum(len(r) - 48 for r in records)  # payload-only
+        # Each record has a 48-byte fixed prefix (op_kind + in_rank + 4 in_shape
+        # + out_rank + 4 out_shape + param_bytes = 4*12 = 48).
         header = struct.pack("<4sIII", b"CINF", CINF_VERSION, len(records), weight_bytes)
         return header + b"".join(records)
 
 
-def export_model(model: nn.Module, sample: torch.Tensor, out_path: str | bytes) -> None:
+def export_model(model: nn.Module, sample: torch.Tensor, out_path: str | bytes | io.BufferedIOBase) -> None:
     """Export a supported `model` to a .cinf file at `out_path`.
 
     `sample` is a representative input tensor used to walk the model
     and infer shapes. Its values are not embedded in the .cinf file.
     """
     blob = _emit(model, sample)
+    if hasattr(out_path, "write"):
+        out_path.write(blob)
+        return
     if isinstance(out_path, (bytes, bytearray)):
-        # Allow callers to pass an open file-like or a path.
-        if hasattr(out_path, "write"):
-            out_path.write(blob)
-            return
         out_path = bytes(out_path)
     with open(out_path, "wb") as f:
         f.write(blob)

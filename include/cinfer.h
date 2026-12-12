@@ -92,7 +92,6 @@ void* cinf_arena_alloc(cinf_arena_t* a, size_t n, size_t align);
 uint32_t cinf_numel(const cinf_tensor_t* t);
 int      cinf_shape_eq(const cinf_tensor_t* a, const cinf_tensor_t* b);
 void     cinf_shape_copy(cinf_tensor_t* dst, const cinf_tensor_t* src);
-size_t   cinf_shape_total(const cinf_tensor_t* t);
 
 /* Per-op forward declarations, called by cinf_forward. */
 void cinf_op_linear   (const cinf_tensor_t* in, cinf_tensor_t* out, const float* params, uint32_t params_len);

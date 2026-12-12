@@ -14,11 +14,13 @@
 static int load_file(const char* path, unsigned char** out, size_t* out_size) {
     FILE* f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); return -1; }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fprintf(stderr, "seek failed on %s\n", path); fclose(f); return -1; }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char* b = (unsigned char*)malloc((size_t)sz);
-    if (fread(b, 1, (size_t)sz, f) != (size_t)sz) {
+    if (sz < 0) { fprintf(stderr, "ftell failed on %s\n", path); fclose(f); return -1; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fprintf(stderr, "seek failed on %s\n", path); fclose(f); return -1; }
+    unsigned char* b = (unsigned char*)malloc(sz > 0 ? (size_t)sz : 1u);
+    if (!b) { fprintf(stderr, "out of memory reading %s\n", path); fclose(f); return -1; }
+    if (sz > 0 && fread(b, 1, (size_t)sz, f) != (size_t)sz) {
         fprintf(stderr, "short read on %s\n", path);
         free(b); fclose(f); return -1;
     }
@@ -52,14 +54,18 @@ int main(int argc, char** argv) {
     unsigned char* inb; size_t isz;
     if (load_file(in_path, &inb, &isz) != 0) { cinf_free_model(&m); free(blob); return 1; }
     uint32_t in_n = cinf_numel(m.input);
-    if ((uint32_t)(isz / sizeof(float)) != in_n) {
-        fprintf(stderr, "input size mismatch: model wants %u floats, file has %zu\n",
-                in_n, isz / sizeof(float));
+    if (isz != (size_t)in_n * sizeof(float)) {
+        fprintf(stderr, "input size mismatch: model wants %zu bytes (%u floats), file has %zu bytes\n",
+                (size_t)in_n * sizeof(float), in_n, isz);
         cinf_free_model(&m); free(blob); free(inb); return 1;
     }
 
     uint32_t out_n = cinf_numel(m.output);
     float* out = (float*)calloc(out_n, sizeof(float));
+    if (!out) {
+        fprintf(stderr, "out of memory allocating output buffer\n");
+        cinf_free_model(&m); free(blob); free(inb); return 1;
+    }
 
     s = cinf_forward(&m, (const float*)inb, out);
     if (s != CINF_OK) {

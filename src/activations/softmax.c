@@ -38,6 +38,21 @@ void cinf_op_softmax(const cinf_tensor_t* in, cinf_tensor_t* out,
         for (uint32_t i = 1; i < inner; ++i) {
             if (xr[i] > m) m = xr[i];
         }
+        if (!isfinite(m)) {
+            if (isinf(m) && m > 0.0f) {
+                uint32_t cnt = 0;
+                for (uint32_t i = 0; i < inner; ++i) {
+                    if (isinf(xr[i]) && xr[i] > 0.0f) { yr[i] = 1.0f; ++cnt; }
+                    else { yr[i] = 0.0f; }
+                }
+                float inv_cnt = (cnt > 0) ? (1.0f / (float)cnt) : 0.0f;
+                for (uint32_t i = 0; i < inner; ++i) yr[i] *= inv_cnt;
+            } else {
+                float uniform = 1.0f / (float)inner;
+                for (uint32_t i = 0; i < inner; ++i) yr[i] = uniform;
+            }
+            continue;
+        }
         float sum = 0.0f;
         for (uint32_t i = 0; i < inner; ++i) {
             float e = expf(xr[i] - m);

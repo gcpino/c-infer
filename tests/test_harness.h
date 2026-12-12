@@ -61,11 +61,13 @@ static const char* cinf_test_name = "<unnamed>";
 static unsigned char* cinf_read_file(const char* path, size_t* out_size) {
     FILE* f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fprintf(stderr, "seek failed on %s\n", path); fclose(f); return NULL; }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char* buf = (unsigned char*)malloc((size_t)sz);
-    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+    if (sz < 0) { fprintf(stderr, "ftell failed on %s\n", path); fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fprintf(stderr, "seek failed on %s\n", path); fclose(f); return NULL; }
+    unsigned char* buf = (unsigned char*)malloc(sz > 0 ? (size_t)sz : 1u);
+    if (!buf) { fprintf(stderr, "out of memory reading %s\n", path); fclose(f); return NULL; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
         fprintf(stderr, "short read on %s\n", path);
         free(buf); fclose(f); return NULL;
     }
